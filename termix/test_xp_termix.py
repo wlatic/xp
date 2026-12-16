@@ -315,7 +315,7 @@ class NativeTests(unittest.TestCase):
             xp.save_cache(cfg, key, xp.resolve_rows(*self.fixture()))
             cache = xp.paths()[1] / (cfg['account'] + '.enc')
             original = cache.read_bytes()
-            with patch.object(xp, 'download', side_effect=xp.Error('offline')) as download:
+            with patch.object(xp, 'download_candidate', side_effect=xp.Error('offline')) as download:
                 snapshot = xp.inventory(cfg, 'API-SECRET', key)
                 self.assertEqual(len(snapshot['hosts']), 2)
                 download.assert_called_once()
@@ -330,7 +330,7 @@ class NativeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.object(xp, 'paths', return_value=(Path(folder)/'config', Path(folder)/'data')):
             cfg, key = self.config(), os.urandom(32)
             xp.save_cache(cfg, key, xp.resolve_rows(*self.fixture()))
-            with patch.object(xp.fcntl, 'flock', side_effect=BlockingIOError), patch.object(xp, 'download') as download:
+            with patch.object(xp.fcntl, 'flock', side_effect=BlockingIOError), patch.object(xp, 'download_candidate') as download:
                 self.assertEqual(len(xp.inventory(cfg, 'SECRET', key)['hosts']), 2)
                 download.assert_not_called()
 
@@ -351,9 +351,9 @@ class NativeTests(unittest.TestCase):
             xp.NoRedirect().redirect_request(None, None, 302, '', {}, 'https://other.invalid')
 
     def test_refresh_has_total_deadline(self):
-        with patch.object(xp, 'get_rows', side_effect=lambda *args: time.sleep(0.1)), patch.object(xp.queue.Queue, 'get', side_effect=xp.queue.Empty):
-            with self.assertRaisesRegex(xp.Error, '5 seconds'):
-                xp.download('https://host', 'API-SECRET')
+        with patch.object(xp, 'request_json', side_effect=lambda *args: time.sleep(0.1)):
+            with self.assertRaisesRegex(xp.Error, 'timed out'):
+                xp.download_candidate('https://host', 'API-SECRET', None, timeout=0.02)
 
     def test_no_plaintext_keyring_fallback(self):
         with patch.dict('sys.modules', {'keyring.backends.SecretService': None}):
@@ -402,6 +402,119 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(previous.read_text(), 'original launcher')
             self.assertEqual(target.read_text(), 'new launcher')
 
+class SyncV2Tests(unittest.TestCase):
+    def setUp(self):
+        self.make_fixture()
+
+    def make_fixture(self):
+        self.url = 'https://primary.invalid'
+        self.owner = 'fixture-owner'
+        self.headers = {'x-termix-snapshot-time': xp.datetime.fromtimestamp(time.time()-60, xp.timezone.utc).isoformat(),
+                        'x-termix-snapshot-sha256': 'a' * 64}
+        self.hosts, self.creds = NativeTests.fixture(self)
+        self.hosts[0]['pluginSettings'] = {'tmux-monitor': {'enableTmuxMonitor': True},
+                                           'ssh-terminal': {'autoTmux': True}}
+        self.hosts[1]['pluginSettings'] = {'warpgate': {'useWarpgate': True}}
+        self.inventory = [dict(syncId=h['syncId'], userId=self.owner, hasPassword=True) for h in self.hosts]
+        self.profile = dict(syncId='profile', remoteUserId=self.owner)
+
+        def record(seq, entity, row):
+            return dict(seq=seq, entityType=entity, syncId=row['syncId'], deleted=False, row=row)
+        self.pages = {
+            xp.sync_path(0): dict(changes=[record(1, 'accountProfile', self.profile),
+                                           record(4, 'hosts', self.hosts[0])], nextCursor=4, hasMore=True),
+            xp.sync_path(4): dict(changes=[dict(seq=5, entityType='hosts', syncId='gone', deleted=True, row=None),
+                                           record(7, 'sshCredentials', self.creds[0]),
+                                           record(8, 'hosts', self.hosts[1])], nextCursor=8, hasMore=False)}
+
+    def request(self, url, key, path, deadline):
+        if path == '/users/me':
+            return {'userId': self.owner}, self.headers
+        if path == '/host/db/host':
+            return self.inventory, self.headers
+        return self.pages[path], self.headers
+
+    def test_fresh_single_server_setup_pins_identity_before_sync(self):
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(xp, 'paths', return_value=(Path(folder)/'config', Path(folder)/'data')),
+              patch.object(xp, 'request_json', side_effect=self.request),
+              patch.object(xp, 'keyring_backend') as backend,
+              patch('builtins.input', return_value=self.url),
+              patch.object(xp.getpass, 'getpass', return_value='tmx_fixture')):
+            xp.setup()
+            cfg = xp.read_config()
+            self.assertEqual(cfg['owner_id'], self.owner)
+            backend.return_value.get_password.return_value = backend.return_value.set_password.call_args.args[2]
+            api, key = xp.load_secrets(cfg)
+            self.assertEqual(api, 'tmx_fixture')
+            self.assertEqual(len(xp.read_cache(cfg, key)['hosts']), 2)
+            self.assertEqual(xp.inventory(cfg, api, key, force=True)['owner_id'], self.owner)
+
+    def test_single_url_paging_credential_plugin_flags_and_cached_owner(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(xp, 'paths', return_value=(Path(folder)/'config', Path(folder)/'data')), \
+             patch.object(xp, 'request_json', side_effect=self.request):
+            cfg, key = {'url': self.url, 'account': 'a'*32}, os.urandom(32)
+            snapshot = xp.inventory(cfg, 'API', key, force=True)
+            first, second = snapshot['hosts']
+            self.assertEqual(first['password'], 'SECRET-PASSWORD')
+            self.assertTrue(first['tmux'] and first['auto_tmux'])
+            self.assertTrue(second['unavailable_reason'])
+            self.assertEqual(snapshot['owner_id'], self.owner)
+            self.owner = 'other'
+            with self.assertRaisesRegex(xp.Error, 'identity'):
+                xp.inventory(cfg, 'API', key, force=True)
+            self.assertEqual(xp.read_cache(cfg, key), snapshot)
+
+    def test_every_page_must_use_same_verified_standby(self):
+        def changed(url, key, path, deadline):
+            data, headers = self.request(url, key, path, deadline)
+            if path == xp.sync_path(4):
+                headers = {**headers, 'x-termix-snapshot-sha256': 'b'*64}
+            return data, headers
+        with patch.object(xp, 'request_json', side_effect=self.request):
+            hosts, metadata = xp.download_candidate(self.url, 'API', self.owner, standby=True)
+            self.assertEqual(len(hosts), 2)
+            self.assertEqual(metadata['snapshot_sha256'], 'a'*64)
+        with patch.object(xp, 'request_json', side_effect=changed):
+            with self.assertRaisesRegex(xp.Error, 'snapshot'):
+                xp.download_candidate(self.url, 'API', self.owner, standby=True)
+
+    def test_reject_incomplete_pages_wrong_owner_and_withheld_secrets(self):
+        for damage in ('cursor', 'missing', 'different-account', 'withheld', 'secret-flag', 'duplicate', 'no-reference', 'partial'):
+            with self.subTest(damage=damage):
+                self.make_fixture()
+                page = self.pages[xp.sync_path(4)]
+                if damage == 'cursor':
+                    page.update(nextCursor=4, hasMore=True)
+                elif damage == 'missing':
+                    page['changes'].pop()
+                    page['nextCursor'] = 7
+                elif damage == 'different-account':
+                    self.profile['remoteUserId'] = 'another'
+                elif damage == 'withheld':
+                    self.creds[0]['password'] = None
+                elif damage == 'secret-flag':
+                    self.hosts[0]['secretWithheld'] = True
+                elif damage == 'no-reference':
+                    self.inventory[0]['credentialId'] = 1
+                    self.hosts[0].pop('credentialSyncId')
+                elif damage == 'duplicate':
+                    page['changes'][-1] = dict(self.pages[xp.sync_path(0)]['changes'][-1], seq=8)
+                else:
+                    page['changes'][-1]['row'] = None
+                with patch.object(xp, 'request_json', side_effect=self.request), self.assertRaises(xp.Error):
+                    xp.download_candidate(self.url, 'API', self.owner)
+
+    def test_unauthorized_sync_never_retries_legacy(self):
+        def denied(url, key, path, deadline):
+            if path == xp.sync_path(0):
+                raise xp.urllib.error.HTTPError(url+path, 403, 'denied', {}, None)
+            return self.request(url, key, path, deadline)
+        with patch.object(xp, 'request_json', side_effect=denied) as request, self.assertRaisesRegex(xp.Error, '403'):
+            xp.download_candidate(self.url, 'API', self.owner)
+        self.assertNotIn('/sync/hosts', [call.args[2] for call in request.call_args_list])
+
+
 class CascadeTests(unittest.TestCase):
     def fixture(self):
         hosts, credentials = NativeTests.fixture(self)
@@ -424,6 +537,8 @@ class CascadeTests(unittest.TestCase):
             if url == 'https://standby.invalid' and not missing:
                 headers = {'x-termix-snapshot-time': timestamp,
                            'x-termix-snapshot-sha256': ('b' if mismatch and path.endswith('sshCredentials') else 'a')*64}
+            if path == xp.sync_path(0):
+                raise xp.urllib.error.HTTPError(url + path, 404, 'Not Found', {}, None)
             if path == '/users/me':
                 return {'userId': owner}, headers
             return {'rows': hosts if path.endswith('/hosts') else credentials}, headers
@@ -480,7 +595,8 @@ class CascadeTests(unittest.TestCase):
         base = self.responses()
         def simultaneous(url, key, path, deadline):
             calls.append((url, deadline))
-            barrier.wait(timeout=0.5)
+            if not path.startswith(("/sync/hosts", "/sync/sshCredentials")):
+                barrier.wait(timeout=0.5)
             return base(url, key, path, deadline)
         with patch.object(xp, 'request_json', side_effect=simultaneous):
             hosts, metadata = xp.download_candidate('https://standby.invalid', 'SECRET', 'fixture-owner', standby=True, timeout=1)
@@ -492,7 +608,7 @@ class CascadeTests(unittest.TestCase):
         release = threading.Event()
         base = self.responses()
         def partial(url, key, path, deadline):
-            if path.endswith('sshCredentials'):
+            if path == xp.sync_path(0):
                 raise xp.Error('credential read failed')
             release.wait(timeout=1)
             return base(url, key, path, deadline)

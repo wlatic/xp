@@ -49,14 +49,23 @@ at login. Use `--direct --plain` for emergency direct access.
 
 ## Remote command-line access
 
-For Termix Server 2.7.1, use the matching 1.0.x CLI. A working 1.0.x login
-can stay in place. For a fresh setup on this server version, run the following
-and sign in to your own Termix origin.
+For Termix 2.9.1 and 26.12.1, enable SSH Terminal and Tmux Monitor on the
+server. Termix 26.12.1 also needs the **Sync** plugin enabled to refresh
+the encrypted host cache.
+Both CLI 1.0.2 and 1.4.0 resumed a running tmux session after a connection
+drop in testing on Termix 26.12.1. Keep your current CLI login if it works.
+
+For a fresh installation with a Termix password, use your own server URL.
 
 ```bash
-npm install -g @termix-ssh/cli@1.0.2
-termix login --url https://termix.homenet.house
+npm install -g @termix-ssh/cli@1.4.0 && termix login --url https://termix.homenet.house
 ```
+
+On Termix 2.7.1 use `@termix-ssh/cli@1.0.2`. CLI 1.4.0's `--sso` flag
+cannot read the provider list returned by Termix 2.9.1 and 26.12.1. If you
+sign in through Authentik and your CLI session expires, you can still use the
+Termix web terminal to resume your tmux session. The CLI requires a session
+login for interactive SSH. An API key alone can sync the inventory.
 
 The login uses your Termix account. Verify keyring storage on your system, as
 the CLI may store its token in its local config if keyring support is missing. The
@@ -168,12 +177,11 @@ remain intact. Installation and endpoint changes are performed by you locally.
 Every normal `xp` invocation then tries the primary, the standby, and finally its
 existing encrypted cache. Both network attempts share a five-second total deadline:
 the primary receives up to 3.5 seconds, and the standby receives the remaining time.
-Each candidate reads account identity, hosts and credentials concurrently from that
-one server. All three responses must pass account and snapshot validation before
-any cache update; slow requests cannot delay the deadline or write data later.
-Hosts and credentials always come from a complete response pair on the same server;
-account identity is checked even for an empty inventory. A failed, partial or
-unauthorized response cannot overwrite the cache. `--offline` skips both servers;
+Every response must come from the same server and pass account and snapshot
+validation before a cache update. This includes each page of the sync feed.
+Slow requests cannot delay the deadline or write data later. Account identity is
+checked even for an empty inventory. A failed, partial or unauthorized response
+cannot overwrite the cache. `--offline` skips both servers and
 `--sync` reports failure when neither provides a usable refresh.
 
 The standby gate must attach identical `X-Termix-Snapshot-Time` and
@@ -209,9 +217,14 @@ Restore the timestamped `xp.before-termix-*` file reported by the installer to `
 
 ## Implementation and verification
 
-The adapter reads Termix's supported `/sync/hosts` and `/sync/sshCredentials` endpoints, resolves credential references by stable sync UUID, validates both responses, then atomically promotes the encrypted snapshot. It never writes to Termix. A nonblocking lock prevents the daily job and an interactive refresh from overwriting one another. Refreshing uses the saved API key and does not require an Authentik sign-in; actual SSH uses the target's cached credentials.
+The adapter reads `/users/me`, `/host/db/host` and `/sync/v2/changes`. It checks
+the sync account and host list, follows all pages, resolves saved credentials by
+sync ID and reads plugin settings for tmux. Older servers use `/sync/hosts` and
+`/sync/sshCredentials`. A nonblocking lock keeps concurrent updates from replacing
+one another. Sync uses the saved API key and sends only GET requests. Direct
+SSH uses the encrypted cache.
 
-Source checked against Termix 2.7.1 commit `76fd9eedbf0f7e853d5ffe40717cac126ffe6a98`. Tests run with:
+Tested on Termix 2.7.1, 2.9.1 and 26.12.1-full. Run the tests from this directory.
 
 ```bash
 python3 -m unittest discover -s . -p 'test_*.py'
@@ -221,10 +234,11 @@ An isolated actual Termix backend and SSH server were used to verify API-key dat
 
 ### Update an existing Linux installation
 
-Run this in a local Linux terminal; no sudo or repeated setup is needed:
+Run this in a local Linux terminal. This updates only xp and checks sync.
+It preserves the installed Termix CLI and its login.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wlatic/xp/feat/termix-offline/termix/update.sh | bash
+bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/wlatic/xp/feat/termix-offline/termix/update.sh | bash' && xp --sync
 ```
 
 The updater downloads the current `feat/termix-offline` source into a temporary

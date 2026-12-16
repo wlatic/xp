@@ -85,6 +85,7 @@ def read_config():
             raise ValueError()
         if 'servers' in cfg:
             validate_servers(cfg['servers'])
+        if 'servers' in cfg or 'owner_id' in cfg:
             if not isinstance(cfg.get('owner_id'), str) or not cfg['owner_id']:
                 raise ValueError()
         return cfg
@@ -118,19 +119,6 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise Error('Termix redirected the export request; check the configured base URL.')
 
 
-def get_rows(url, api_key, table):
-    request = urllib.request.Request(url + '/sync/' + table, headers={'Authorization': 'Bearer ' + api_key, 'Accept': 'application/json'})
-    opener = urllib.request.build_opener(NoRedirect())
-    with opener.open(request, timeout=5) as response:
-        raw = response.read(MAX_BYTES + 1)
-    if len(raw) > MAX_BYTES:
-        raise Error('Termix sync exceeds the supported size.')
-    payload = json.loads(raw)
-    if not isinstance(payload, dict) or not isinstance(payload.get('rows'), list):
-        raise Error('Unexpected Termix sync response; existing cache preserved.')
-    return payload['rows']
-
-
 def resolve_rows(hosts, credentials):
     by_id = {}
     for credential in credentials:
@@ -161,32 +149,6 @@ def resolve_rows(hosts, credentials):
                 host['credentialAuthType'] = credential.get('authType')
         resolved.append(host)
     return normalize_hosts({'hosts': resolved})
-
-
-def download(url, api_key):
-    # Bound the whole refresh, including DNS and both HTTPS reads. A stalled
-    # daemon only holds in-memory data and never writes/promotes a cache.
-    results = queue.Queue(maxsize=1)
-    def fetch():
-        try:
-            hosts = get_rows(url, api_key, 'hosts')
-            credentials = get_rows(url, api_key, 'sshCredentials')
-            results.put((resolve_rows(hosts, credentials), None))
-        except urllib.error.HTTPError as exc:
-            results.put((None, Error(f'Termix refresh failed (HTTP {exc.code}).')))
-        except Error as exc:
-            results.put((None, exc))
-        except Exception:
-            results.put((None, Error('Termix refresh unavailable or invalid; existing cache preserved.')))
-    threading.Thread(target=fetch, daemon=True).start()
-    try:
-        hosts, error = results.get(timeout=5)
-    except queue.Empty:
-        raise Error('Termix refresh timed out after 5 seconds.') from None
-    if error:
-        raise error
-    return hosts
-
 
 
 def validate_servers(servers):
@@ -252,49 +214,142 @@ def standby_generation(headers, now):
     return value, digest
 
 
+def sync_path(cursor):
+    return f'/sync/v2/changes?cursor={cursor}&types=accountProfile,hosts,sshCredentials'
+
+
+def read_parallel(read, paths, deadline):
+    # Workers share one origin and deadline. Only the caller can promote data.
+    results = queue.Queue(maxsize=len(paths))
+    def worker(path):
+        try:
+            results.put((path, read(path), None))
+        except Exception as exc:
+            results.put((path, None, exc))
+    for path in paths:
+        threading.Thread(target=worker, args=(path,), daemon=True).start()
+    responses = {}
+    for _ in paths:
+        try:
+            path, response, error = results.get(timeout=max(0, deadline-time.monotonic()))
+        except queue.Empty:
+            raise Error('Termix server attempt timed out.') from None
+        if error:
+            raise error
+        responses[path] = response
+    return [responses[path] for path in paths]
+
+
+def sync_v2(first, inventory, owner, read):
+    # Termix holds one current record (or tombstone) per sync ID. Rebuild
+    # from zero on every refresh so an interrupted page never becomes a cache.
+    tables = {'accountProfile': {}, 'hosts': {}, 'sshCredentials': {}}
+    cursor, page, size = 0, first, 0
+    seen = set()
+    while True:
+        if (not isinstance(page, dict) or not isinstance(page.get('changes'), list)
+                or type(page.get('hasMore')) is not bool or type(page.get('nextCursor')) is not int):
+            raise Error('Incomplete Termix sync page.')
+        size += len(json.dumps(page, ensure_ascii=False).encode())
+        if size > MAX_BYTES:
+            raise Error('Termix sync exceeds the supported size.')
+        last = cursor
+        for change in page['changes']:
+            if (not isinstance(change, dict) or change.get('entityType') not in tables
+                    or not isinstance(change.get('syncId'), str) or not change['syncId']
+                    or type(change.get('seq')) is not int or change['seq'] <= last
+                    or type(change.get('deleted')) is not bool):
+                raise Error('Invalid Termix sync record.')
+            last = change['seq']
+            table, uid, row = tables[change['entityType']], change['syncId'], change.get('row')
+            identity = (change['entityType'], uid)
+            if identity in seen:
+                raise Error('Termix inventory changed during sync.')
+            seen.add(identity)
+            if change['deleted']:
+                if row is not None:
+                    raise Error('Invalid Termix deletion.')
+                continue
+            if (not isinstance(row, dict) or row.get('syncId') != uid
+                    or row.get('userId', owner) != owner or row.get('secretWithheld')):
+                raise Error('Missing, withheld or mismatched Termix data.')
+            table[uid] = row
+        if last != page['nextCursor'] or (page['hasMore'] and last == cursor):
+            raise Error('Invalid Termix sync cursor.')
+        if not page['hasMore']:
+            break
+        cursor = last
+        page = read(sync_path(cursor))
+
+    profiles = list(tables['accountProfile'].values())
+    if len(profiles) != 1 or profiles[0].get('remoteUserId') != owner:
+        raise Error('Termix sync account identity differs from the authenticated account.')
+
+    # A server can skip a row that failed to serialize. Compare the full
+    # owner inventory and secret-presence flags before replacing a good cache.
+    if not isinstance(inventory, list):
+        raise Error('Missing Termix host inventory.')
+    expected = {}
+    for item in inventory:
+        if not isinstance(item, dict):
+            raise Error('Invalid Termix host inventory.')
+        if item.get('isShared') or item.get('localOnly'):
+            continue
+        uid = item.get('syncId')
+        if item.get('userId') != owner or item.get('ownerId', owner) != owner or uid in expected:
+            raise Error('Invalid Termix inventory identity.')
+        expected[uid] = item
+    if expected.keys() != tables['hosts'].keys():
+        raise Error('Termix sync omitted hosts or the inventory changed.')
+    hosts = resolve_rows(tables['hosts'].values(), tables['sshCredentials'].values())
+    for uid, host in zip(tables['hosts'], hosts, strict=True):
+        if expected[uid].get('credentialId') and not tables['hosts'][uid].get('credentialSyncId'):
+            raise Error('Termix omitted a saved credential reference.')
+        for flag, field in [('hasKey', 'key'), ('hasKeyPassword', 'keyPassword'), ('hasPassword', 'password')]:
+            if expected[uid].get(flag) and not host[field]:
+                raise Error('Termix withheld a saved credential. Previous cache preserved.')
+    return hosts
+
+
 def download_candidate(url, api_key, owner_id, *, standby=False, timeout=5):
     deadline, started = time.monotonic() + timeout, time.time()
     def fetch():
-        # Independent reads share one origin/deadline. Daemon workers cannot
-        # promote data, and a stalled TLS/DNS request cannot delay shutdown.
-        results = queue.Queue(maxsize=3)
-        paths = ('/users/me', '/sync/hosts', '/sync/sshCredentials')
-        def read(index, path):
+        def request(path):
             try:
-                results.put((index, request_json(url, api_key, path, deadline), None))
-            except Exception as exc:
-                results.put((index, None, exc))
-        for index, path in enumerate(paths):
-            threading.Thread(target=read, args=(index, path), daemon=True).start()
-        responses = [None] * len(paths)
-        for _ in paths:
-            try:
-                index, response, error = results.get(timeout=max(0, deadline-time.monotonic()))
-            except queue.Empty:
-                raise Error('Termix server attempt timed out.') from None
-            if error:
-                raise error
-            responses[index] = response
-        me, owner_headers = responses[0]
-        owner = response_owner(me)
+                return request_json(url, api_key, path, deadline)
+            except urllib.error.HTTPError as exc:
+                if path == sync_path(0) and exc.code == 404:
+                    return None  # Termix 2.7 has only the two legacy tables.
+                if path in ('/sync/hosts', '/sync/sshCredentials') and exc.code == 404:
+                    raise Error('Termix sync unavailable. Check that the Sync plugin is enabled.') from None
+                raise Error(f'Termix refresh failed (HTTP {exc.code}).') from None
+
+        me, first, inventory = read_parallel(request, ('/users/me', sync_path(0), '/host/db/host'), deadline)
+        owner = response_owner(me[0])
         if owner_id and owner != owner_id:
             raise Error('Termix account identity differs from the configured primary.')
-        rows = []
-        generations = [standby_generation(owner_headers, started)] if standby else []
-        for payload, headers in responses[1:]:
-            if not isinstance(payload, dict) or not isinstance(payload.get('rows'), list):
-                raise Error('Incomplete Termix inventory; previous cache preserved.')
-            if any(not isinstance(row, dict) or row.get('userId') != owner for row in payload['rows']):
-                raise Error('Termix inventory contains a different account identity.')
-            if standby:
-                generations.append(standby_generation(headers, started))
-            rows.append(payload['rows'])
-        if standby and len(set(generations)) != 1:
-            raise Error('Standby changed snapshot during refresh; previous cache preserved.')
-        metadata = {'source': url, 'data_time': generations[0][0] if standby else started, 'owner_id': owner}
+        generation = standby_generation(me[1], started) if standby else None
+        def payload(response):
+            data, headers = response
+            if standby and standby_generation(headers, started) != generation:
+                raise Error('Standby changed snapshot during refresh; previous cache preserved.')
+            return data
+
+        if first is not None:
+            hosts = sync_v2(payload(first), payload(inventory), owner, lambda path: payload(request(path)))
+        else:
+            rows = []
+            for data in read_parallel(lambda path: payload(request(path)), ('/sync/hosts', '/sync/sshCredentials'), deadline):
+                if not isinstance(data, dict) or not isinstance(data.get('rows'), list):
+                    raise Error('Incomplete Termix inventory; previous cache preserved.')
+                if any(not isinstance(row, dict) or row.get('userId') != owner for row in data['rows']):
+                    raise Error('Termix inventory contains a different account identity.')
+                rows.append(data['rows'])
+            hosts = resolve_rows(*rows)
+        metadata = {'source': url, 'data_time': generation[0] if standby else started, 'owner_id': owner}
         if standby:
-            metadata['snapshot_sha256'] = generations[0][1]
-        return resolve_rows(*rows), metadata
+            metadata['snapshot_sha256'] = generation[1]
+        return hosts, metadata
     return bounded_result(fetch, timeout)
 
 
@@ -357,8 +412,13 @@ def normalize_hosts(payload):
         # for direct SSH, not arbitrary remote snippets or terminal configuration.
         host = {field: row.get(field) for field in ('name', 'ip', 'port', 'username', 'folder', 'tags', 'authType', 'password', 'key', 'keyPassword')}
         # Use the same opt-in as the web monitor. A stale cache stays plain.
-        host['tmux'] = row.get('enableTmuxMonitor') in (True, 1)
-        terminal = row.get('terminalConfig')
+        plugins = row.get('pluginSettings') or {}
+        if not isinstance(plugins, dict) or any(not isinstance(plugins.get(name, {}), dict)
+                                                for name in ('tmux-monitor', 'ssh-terminal', 'warpgate', 'vault')):
+            raise Error('Invalid Termix plugin settings.')
+        monitor = plugins.get('tmux-monitor', {})
+        host['tmux'] = monitor.get('enableTmuxMonitor', row.get('enableTmuxMonitor')) in (True, 1)
+        terminal = plugins.get('ssh-terminal', row.get('terminalConfig'))
         if isinstance(terminal, str):
             try:
                 terminal = json.loads(terminal)
@@ -392,7 +452,10 @@ def normalize_hosts(payload):
             reason = 'Port knocking unsupported'
         elif nonempty_config(row.get('jumpHosts')) or row.get('useSocks5') or nonempty_config(row.get('socks5ProxyChain')):
             reason = 'Jump hosts / SOCKS require separate configuration'
-        elif row.get('useWarpgate') or row.get('certPublicKey') or row.get('vaultProfileId') or row.get('vaultProfileSyncId') or row.get('credentialAuthType') not in (None, 'password', 'key'):
+        elif (row.get('useWarpgate') or plugins.get('warpgate', {}).get('useWarpgate')
+              or row.get('certPublicKey') or row.get('vaultProfileId') or row.get('vaultProfileSyncId')
+              or plugins.get('vault', {}).get('vaultProfileId') or plugins.get('vault', {}).get('vaultProfileSyncId')
+              or row.get('credentialAuthType') not in (None, 'password', 'key')):
             reason = 'Certificate, gateway or dynamic authentication unsupported'
         elif row.get('forceKeyboardInteractive') in (True, 'true'):
             reason = 'Forced keyboard-interactive authentication unsupported'
@@ -448,8 +511,8 @@ def setup():
     api_key = getpass.getpass('Termix API key (hidden): ').strip()
     if not api_key.startswith('tmx_'):
         raise Error('Expected a Termix API key beginning tmx_.')
-    hosts = download(url, api_key)
-    cfg = {'url': url, 'account': secrets.token_hex(16)}
+    hosts, metadata = download_candidate(url, api_key, None)
+    cfg = {'url': url, 'account': secrets.token_hex(16), 'owner_id': metadata['owner_id']}
     key = secrets.token_bytes(32)
     try:
         keyring_backend().set_password(SERVICE, cfg['account'], json.dumps({'api_key': api_key, 'cache_key': base64.b64encode(key).decode()}))
@@ -459,7 +522,7 @@ def setup():
         raise Error('Could not save credentials in the Linux Secret Service keyring.') from None
     # Save config last so a failed initial fetch/keyring write cannot replace an
     # existing setup. Previous keyring entries remain recoverable if reconfigured.
-    save_cache(cfg, key, hosts)
+    save_cache(cfg, key, hosts, metadata)
     atomic_write(cfg_dir / 'config.json', json.dumps(cfg).encode())
     print(f'Setup complete: {len(hosts)} hosts cached with encryption. No SSH connection opened.')
 
@@ -493,8 +556,10 @@ def _inventory(cfg, api_key, key, *, offline=False, force=False):
         try:
             if cfg.get('servers'):
                 hosts, metadata = download_servers(cfg, api_key, cached)
-                return save_cache(cfg, key, hosts, metadata)
-            return save_cache(cfg, key, download(cfg['url'], api_key))
+            else:
+                owner = cfg.get('owner_id') or (cached or {}).get('owner_id')
+                hosts, metadata = download_candidate(cfg['url'], api_key, owner)
+            return save_cache(cfg, key, hosts, metadata)
         except (Error, OSError) as exc:
             if force or not cached:
                 if isinstance(exc, OSError):
