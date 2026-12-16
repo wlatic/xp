@@ -13,6 +13,16 @@ or `--via-termix`, use the official Termix CLI. Keep normal SSH host key checks.
 Keep passwords off command lines and out of the environment. Private keys
 remain in memfd and askpass uses a protected local socket.
 
+## Persistent sessions
+
+Use the Termix Tmux Monitor flag for per-host opt-in, default session `xp`.
+Keep the web Auto-Tmux option separate. Termix 2.7.1 uses CLI 1.0.x. Its
+`--tmux` option only attaches existing sessions, so use a single interactive
+`--command` to create or attach. A closed WebSocket can report status zero.
+Test abrupt loss and deliberate exit separately. Retry only an established
+session on the same route with an exact name. Never replay input, run package
+installs, replace a missing session on retry, or alter tmux defaults.
+
 ## Verification
 
 Run `python3 -m unittest discover -s termix -p 'test_*.py'` from repository root.

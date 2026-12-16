@@ -5,6 +5,7 @@ import base64
 from datetime import datetime, timezone
 import math
 import getpass
+import errno
 import fcntl
 import hashlib
 import json
@@ -15,12 +16,15 @@ import queue
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
+import tty
 import time
 import urllib.error
 import urllib.parse
@@ -352,6 +356,15 @@ def normalize_hosts(payload):
         # Stable sync references have been resolved inline. Preserve only fields needed
         # for direct SSH, not arbitrary remote snippets or terminal configuration.
         host = {field: row.get(field) for field in ('name', 'ip', 'port', 'username', 'folder', 'tags', 'authType', 'password', 'key', 'keyPassword')}
+        # Use the same opt-in as the web monitor. A stale cache stays plain.
+        host['tmux'] = row.get('enableTmuxMonitor') in (True, 1)
+        terminal = row.get('terminalConfig')
+        if isinstance(terminal, str):
+            try:
+                terminal = json.loads(terminal)
+            except ValueError:
+                terminal = None
+        host['auto_tmux'] = isinstance(terminal, dict) and terminal.get('autoTmux') is True
         for field in ('password', 'key', 'keyPassword'):
             if host[field] is not None and not isinstance(host[field], str):
                 raise Error('Invalid credential in Termix export; existing cache preserved.')
@@ -621,26 +634,142 @@ def termix_host_id(host, termix_url):
     return str(matches[0]['id'])
 
 
-def connect_via_termix(host, termix_url):
+class SessionInterrupted(Exception):
+    """The transport ended between entry to tmux and a normal exit."""
+
+
+def validate_session_name(name):
+    if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_-]{0,47}', name):
+        raise Error('Session names must be 1–48 letters, digits, hyphens or underscores and cannot start with a hyphen.')
+    return name
+
+
+def session_command(name, resume, remote):
+    # Termix runs --command in a login shell. Use one line so no commands
+    # can end up as input to an attached pane.
+    validate_session_name(name)
+    action = f'attach-session -t ={name}' if resume else f'new-session -A -s {name}'
+    # Split the messages across printf arguments. The echoed command itself
+    # must never count as the shell starting or ending a session.
+    nonce = secrets.token_hex(4)
+    start = f'xp: opening tmux {name} [{nonce}]'
+    end = f'xp: left tmux {name} [{nonce}]'
+    plain = ':' if remote else 'exec "${SHELL:-/bin/sh}" -l'
+    fallback = 'exit 1' if resume else plain
+    command = (
+        'if [ -z "$TMUX" ] && command -v tmux >/dev/null 2>&1; then '
+        f"printf 'xp: opening tmux %s [{nonce}]\\n' {name}; "
+        f"tmux -u {action}; rc=$?; printf 'xp: left tmux %s [{nonce}]\\n' {name}; "
+        f'if [ "$rc" = 0 ]; then exit 0; fi; '
+        f"echo 'xp: tmux failed.'; {fallback}; "
+        f"else echo 'xp: tmux unavailable or already inside tmux.'; {fallback}; fi"
+    )
+    return command, start.encode(), end.encode()
+
+
+def run_terminal(argv, env, name, resume, *, remote):
+    if not name:
+        return subprocess.call(argv, env=env)
+    command, start, end = session_command(name, resume, remote)
+    argv = argv + (['--command', command] if remote else [command])
+    # The Termix CLI reports status 0 even on WebSocket loss. Watch only
+    # output, never input. Both clients require a real tty for resizing.
+    out = sys.stdout.fileno()
+    stdin = sys.stdin.fileno()
+    original = termios.tcgetattr(stdin)
+    master, slave = os.openpty()
+    previous = signal.getsignal(signal.SIGWINCH)
+    active = False
+    tail = b''
+
+    def resize(*_):
+        size = fcntl.ioctl(out, termios.TIOCGWINSZ, bytes(8))
+        fcntl.ioctl(master, termios.TIOCSWINSZ, size)
+
+    try:
+        tty.setraw(slave)
+        resize()
+        signal.signal(signal.SIGWINCH, resize)
+        with subprocess.Popen(argv, env=env, stdout=slave) as process:
+            os.close(slave)
+            slave = None
+            try:
+                while True:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
+                    if not chunk:
+                        break
+                    data = tail + chunk
+                    if start in data:
+                        active = True
+                    if end in data:
+                        active = False
+                    tail = data[-max(len(start), len(end)):]
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                status = process.wait()
+            except BaseException:
+                process.terminate()
+                raise
+    finally:
+        signal.signal(signal.SIGWINCH, previous)
+        os.close(master)
+        if slave is not None:
+            os.close(slave)
+        # A killed CLI can leave the laptop in raw mode during backoff.
+        try:
+            termios.tcsetattr(stdin, termios.TCSANOW, original)
+        except termios.error:
+            pass  # The terminal itself closed.
+    if active and status in ((0, 1, 255) if remote else (255,)):
+        raise SessionInterrupted()
+    return status
+
+
+def connect_via_termix(host, termix_url, name=None, resume=False):
     binary = shutil.which('termix')
     if not binary:
-        raise Error('This server is not directly reachable. Install the Termix CLI and sign in once to use the remote SSH route.')
+        raise Error('Install the Termix CLI compatible with your server and sign in to use the remote SSH route.')
+    if name and host.get('auto_tmux'):
+        raise Error('Disable Auto-Tmux for this host in Termix. Keep Tmux Monitor enabled, or use --plain.')
     host_id = termix_host_id(host, termix_url)
     env = os.environ.copy()
     env.pop('TERMIX_API_KEY', None)
     env.pop('TERMIX_TOKEN', None)
     env['TERMIX_URL'] = termix_url
-    print('Opening this SSH session through remote Termix in Ghostty…', file=sys.stderr)
-    return subprocess.call([binary, 'ssh', host_id], env=env)
+    print('Opening SSH through Termix…', file=sys.stderr)
+    return run_terminal([binary, 'ssh', host_id], env, name, resume, remote=True)
 
 
-def connect(host, *, termix_url, via_termix=False, direct_only=False):
-    if via_termix or (not direct_only and not direct_tcp_available(host)):
-        return connect_via_termix(host, termix_url)
-    return connect_native(host)
+def connect(host, *, termix_url, via_termix=False, direct_only=False,
+            name=None, reconnect=True):
+    remote = via_termix or (not direct_only and not direct_tcp_available(host))
+    # Don't switch networks or credentials automatically after a drop.
+    for delay in (0, 2, 4, 8, 16, 30, 30):
+        if delay:
+            print(f'xp: connection lost. Retrying {name} in {delay}s (Ctrl+C cancels).', file=sys.stderr)
+            time.sleep(delay)
+            if remote:
+                origin = urllib.parse.urlsplit(termix_url)
+                if not direct_tcp_available({'ip': origin.hostname, 'port': origin.port or 443}, timeout=3):
+                    continue
+            elif not direct_only and not direct_tcp_available(host, timeout=3):
+                continue
+        try:
+            if remote:
+                return connect_via_termix(host, termix_url, name, resume=bool(delay))
+            return connect_native(host, name, resume=bool(delay))
+        except SessionInterrupted:
+            if not reconnect:
+                return 255
+    raise Error(f'Connection unavailable. Reopen your host with --session {name} when online.')
 
 
-def connect_native(host):
+def connect_native(host, name=None, resume=False):
     if host['unavailable_reason']:
         raise Error(host['unavailable_reason'])
     binary = shutil.which('ssh')
@@ -695,8 +824,13 @@ def connect_native(host):
                 argv += ['-o', 'IdentitiesOnly=yes', '-o', 'PreferredAuthentications=publickey', '-i', f'/proc/{os.getpid()}/fd/{keyfd}']
             else:
                 argv += ['-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password,keyboard-interactive']
+            if name:
+                # Older remote terminfo databases may not include Ghostty.
+                if env.get('TERM') == 'xterm-ghostty':
+                    env['TERM'] = 'xterm-256color'
+                argv += ['-tt', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3']
             argv += ['-p', str(host['port']), '-l', host['username'], '--', host['ip']]
-            return subprocess.call(argv, env=env)
+            return run_terminal(argv, env, name, resume, remote=False)
         finally:
             if keyfd is not None:
                 os.close(keyfd)
@@ -715,6 +849,11 @@ def main(argv=None):
     group.add_argument('--offline', action='store_true', help='Use cache without contacting Termix')
     group.add_argument('--via-termix', action='store_true', help='Open the selected shell through remote Termix')
     group.add_argument('--direct', action='store_true', help='Force laptop OpenSSH, including configured SSH proxies')
+    sessions = parser.add_mutually_exclusive_group()
+    sessions.add_argument('--new', action='store_true', help='Open a separate named tmux session')
+    sessions.add_argument('--session', metavar='NAME', help='Open or resume a named tmux session')
+    sessions.add_argument('--plain', action='store_true', help='Open an ordinary shell without xp tmux or retries')
+    parser.add_argument('--no-reconnect', action='store_true', help='Keep tmux but disable automatic retries')
     parser.add_argument('--list', action='store_true', help='Safe JSON inventory, no secrets')
     parser.add_argument('--all', action='store_true', help='Include disabled/unsupported hosts')
     parser.add_argument('--check', action='store_true', help='Show cache status without SSH login')
@@ -755,7 +894,14 @@ def main(argv=None):
             raise Error('Invalid host number.')
         chosen = hosts[int(answer)-1]
     termix_url = cfg.get('servers', [cfg['url']])[0]
-    return connect(chosen, termix_url=termix_url,
+    name = validate_session_name(args.session) if args.session is not None else None
+    if args.new:
+        name = 'xp-' + secrets.token_hex(4)
+    elif not name and chosen.get('tmux') and not args.plain:
+        name = 'xp'
+    if name:
+        print(f'xp: session {name} (resume with --session {name})', file=sys.stderr)
+    return connect(chosen, termix_url=termix_url, name=name, reconnect=not args.no_reconnect,
                    via_termix=args.via_termix,
                    direct_only=args.direct or args.offline)
 

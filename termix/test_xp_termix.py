@@ -101,11 +101,11 @@ class NativeTests(unittest.TestCase):
         host = {'ip': '10.0.10.100', 'port': 22, 'username': 'root'}
         with patch.object(xp, 'direct_tcp_available', return_value=False), patch.object(xp, 'connect_via_termix', return_value=0) as remote, patch.object(xp, 'connect_native') as native:
             self.assertEqual(xp.connect(host, termix_url='https://termix.example'), 0)
-            remote.assert_called_once_with(host, 'https://termix.example')
+            remote.assert_called_once_with(host, 'https://termix.example', None, resume=False)
             native.assert_not_called()
         with patch.object(xp, 'connect_via_termix', return_value=0) as remote, patch.object(xp, 'connect_native', return_value=0) as native:
             xp.connect(host, termix_url='https://termix.example', direct_only=True)
-            native.assert_called_once_with(host)
+            native.assert_called_once_with(host, None, resume=False)
             remote.assert_not_called()
 
     def test_reachable_host_opens_one_ssh_session_with_saved_auth(self):
@@ -147,7 +147,93 @@ class NativeTests(unittest.TestCase):
         with patch.object(xp, 'direct_tcp_available') as probe, patch.object(xp, 'connect_via_termix', return_value=0) as remote:
             xp.connect(host, termix_url='https://termix.example', via_termix=True)
             probe.assert_not_called()
-            remote.assert_called_once_with(host, 'https://termix.example')
+            remote.assert_called_once_with(host, 'https://termix.example', None, resume=False)
+
+    def test_session_choices_follow_monitor_and_explicit_flags(self):
+        rows, creds = self.fixture()
+        for enabled, flags, name in [
+                (True, [], 'xp'), (False, [], None), (True, ['--plain'], None),
+                (True, ['--session', 'deploy'], 'deploy'), (True, ['--new'], 'xp-abc12345')]:
+            host = xp.resolve_rows([dict(rows[0], enableTmuxMonitor=enabled)], creds)[0]
+            with self.subTest(flags=flags, enabled=enabled), \
+                 patch.object(xp, 'read_config', return_value=self.config()), \
+                 patch.object(xp, 'load_secrets', return_value=('API', b'key')), \
+                 patch.object(xp, 'inventory', return_value={'hosts': [host]}), \
+                 patch.object(xp.sys.stdin, 'isatty', return_value=True), \
+                 patch.object(xp.sys.stdout, 'isatty', return_value=True), \
+                 patch.object(xp.secrets, 'token_hex', return_value='abc12345'), \
+                 patch.object(xp, 'connect', return_value=0) as connect, \
+                 contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(xp.main(['docker', '--offline', *flags]), 0)
+                self.assertEqual(connect.call_args.kwargs['name'], name)
+                self.assertTrue(connect.call_args.kwargs['direct_only'])
+
+    def test_validate_names_before_building_shell_commands(self):
+        for bad in ('', '-S', '=other', 'two words', 'x.y', 'x:0', 'a\nb', 'x;id', '$(id)', 'a'*49):
+            with self.subTest(bad=bad), self.assertRaises(xp.Error):
+                xp.session_command(bad, False, False)
+
+    def test_tmux_launch_and_resume_use_one_line_and_exact_session(self):
+        for remote in (True, False):
+            for resume in (True, False):
+                command, start, end = xp.session_command('xp-ab', resume, remote)
+                self.assertNotIn('\n', command)
+                self.assertNotIn(start.decode(), command)
+                self.assertNotIn(end.decode(), command)
+                self.assertIn('attach-session -t =xp-ab' if resume else 'new-session -A -s xp-ab', command)
+                self.assertNotIn('new-session' if resume else 'attach-session', command)
+                subprocess.run(['/bin/sh', '-n', '-c', command], check=True)
+
+    def test_unavailable_or_nested_tmux_keeps_original_remote_shell(self):
+        for env in ({'PATH': '/unavailable'}, {'TMUX': 'inside'}):
+            command, start, end = xp.session_command('xp', False, True)
+            result = subprocess.run(['/bin/sh', '-c', command+'; echo shell-still-open'],
+                                    capture_output=True, check=True, env=env)
+            self.assertIn(b'shell-still-open', result.stdout)
+            self.assertNotIn(start, result.stdout)
+            self.assertNotIn(end, result.stdout)
+
+    def test_retry_sticks_to_same_route_and_name(self):
+        with patch.object(xp, 'direct_tcp_available', side_effect=[False, False, True]), \
+             patch.object(xp, 'connect_via_termix', side_effect=[xp.SessionInterrupted(), 0]) as remote, \
+             patch.object(xp, 'connect_native') as native, patch.object(xp.time, 'sleep') as sleep, \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(xp.connect({}, termix_url='https://example.com', name='xp-abc'), 0)
+            native.assert_not_called()
+            self.assertEqual(sleep.call_count, 2)
+            self.assertEqual(remote.call_count, 2)
+            remote.assert_called_with({}, 'https://example.com', 'xp-abc', resume=True)
+
+    def test_bounded_retries_and_no_retry_on_auth_or_explicit_exit(self):
+        for status in (0, 1, 130, 255, -2):
+            with patch.object(xp, 'connect_native', return_value=status) as native:
+                self.assertEqual(xp.connect({}, termix_url='', direct_only=True, name='xp'), status)
+                native.assert_called_once()
+        with patch.object(xp, 'connect_native', side_effect=xp.SessionInterrupted) as native, \
+             patch.object(xp.time, 'sleep') as sleep, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(xp.connect({}, termix_url='', direct_only=True, name='xp', reconnect=False), 255)
+            sleep.assert_not_called()
+            with self.assertRaisesRegex(xp.Error, '--session xp'):
+                xp.connect({}, termix_url='', direct_only=True, name='xp')
+            self.assertEqual(sleep.call_count, 6)
+            native.assert_called_with({}, 'xp', resume=True)
+
+    def test_cli_zero_on_network_loss_vs_clean_detach(self):
+        # Drive the real output relay through a PTY with a tiny test client.
+        for output, dropped in [('prompt', False), ('start', True), ('start-end', False)]:
+            master, slave = os.openpty()
+            try:
+                with os.fdopen(slave, 'w') as terminal, \
+                     patch.object(xp.sys, 'stdout', terminal), patch.object(xp.sys, 'stdin', terminal), \
+                     patch.object(xp, 'session_command', return_value=('ignored', b'start', b'end')):
+                    args = ['/bin/sh', '-c', 'printf '+output]
+                    if dropped:
+                        with self.assertRaises(xp.SessionInterrupted):
+                            xp.run_terminal(args, {}, 'xp', False, remote=True)
+                    else:
+                        self.assertEqual(xp.run_terminal(args, {}, 'xp', False, remote=True), 0)
+            finally:
+                os.close(master)
 
     def test_ssh_eligibility_uses_credentials_not_ui_or_old_labels(self):
         hosts, creds = self.fixture()
@@ -292,7 +378,7 @@ class NativeTests(unittest.TestCase):
         self.assertTrue(lines[6].lstrip().startswith('3) Build next match'))
         with patch.object(xp, 'read_config', return_value=self.config()), patch.object(xp, 'load_secrets', return_value=('API', b'key')), patch.object(xp, 'inventory', return_value={'hosts': scored}), patch.object(xp, 'select', return_value=scored), patch.object(xp.sys.stdin, 'isatty', return_value=True), patch.object(xp.sys.stdout, 'isatty', return_value=True), patch('builtins.input', return_value='2'), patch('builtins.print'), patch.object(xp, 'connect', return_value=0) as connect:
             self.assertEqual(xp.main(['build', '--offline']), 0)
-        connect.assert_called_once_with(third, termix_url='https://termix.invalid', via_termix=False, direct_only=True)
+        connect.assert_called_once_with(third, termix_url='https://termix.invalid', name=None, reconnect=True, via_termix=False, direct_only=True)
 
     def test_menu_sanitizes_controls_in_cached_labels(self):
         host = xp.resolve_rows(*self.fixture())[0]

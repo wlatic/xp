@@ -2,23 +2,64 @@
 
 Manage hosts and credentials on the Termix website, then type `xp` in Ghostty on Linux. For a directly reachable host, `xp` opens one OpenSSH session using the saved Termix credential. If the laptop cannot reach the host, `xp` opens the session through the remote Termix server in the same terminal. Neither route needs the Termix desktop app running.
 
-If you used an earlier version with Mosh, run the updater once on your laptop. The launcher no longer checks for Mosh or installs packages on either machine. Existing Mosh installations can stay in place. Use tmux on the server to keep work running across disconnects.
+If you used an earlier version with Mosh, run the updater once on your laptop. The launcher no longer checks for Mosh or installs packages on either machine. Existing Mosh installations can stay in place. Enable Tmux Monitor for hosts where you want persistent sessions.
 
 Setup downloads an initial copy of your hosts and credentials. A user timer refreshes it daily; `xp` also attempts a refresh before connecting. Refresh has a five-second total deadline. If the server is unavailable, the last complete encrypted copy remains usable. `xp --offline` skips the server entirely.
 
 Direct SSH still requires a route from your computer to the target. The remote Termix route requires the remote service, its home tunnel, and a Termix CLI login to be available.
 
+## Resume work after a network drop
+
+On each Linux server where you want persistence, install tmux once and enable
+**Tmux Monitor** for its SSH entry in Termix. Leave **Auto-Tmux** off to avoid
+a second session picker. The next inventory refresh picks up the change.
+The first time you connect to a new host through Termix, verify its host key
+in the web terminal. The 1.0.x CLI cannot handle that first-use prompt.
+
+| Command | What opens |
+|---|---|
+| `xp docker` | The `xp` session for that server and Unix account, created if needed |
+| `xp docker --new` | A separate session with a generated name printed on screen |
+| `xp docker --session deploy` | The session named `deploy`, created if needed |
+| `xp docker --no-reconnect` | The same session with automatic retries off |
+| `xp docker --plain` | An ordinary login without the xp tmux wrapper |
+| `xp docker --via-termix` | The same session through Termix, useful on overlapping private networks |
+
+To keep work running, press **Ctrl+B**, release, then press **D** (the default
+tmux binding). To end the shell, type `exit`. Neither action triggers a retry.
+To resume from the browser, sign in on a trusted device, open **Tmux Monitor**,
+select the same server and account, then attach to **xp** or your named session.
+A regular web terminal also works. Run `tmux new-session -A -s xp` there.
+Anyone with access to the same server account can share its tmux sessions.
+
+When the SSH or Termix client reports a lost connection during a session,
+xp retries the same route and exact name, with waits of 2, 4, 8, 16, 30 and
+30 seconds. Ctrl+C during the wait cancels. A retry only attaches to an
+existing session. It never replays your commands. Authentication failures,
+expired CLI logins and problems before tmux starts can require manual action.
+If the CLI is still waiting for a dead connection, you can reopen xp in another
+terminal. Reopen the same session manually after a longer outage or switching
+networks. The server must still be running and keep the tmux process alive.
+A reboot or killing the session ends the running programs.
+
+Hosts without Tmux Monitor, including old cached records, use ordinary SSH
+unless you explicitly request a session. Missing tmux or an existing tmux
+environment keeps the first connection in the shell. No packages are installed
+at login. Use `--direct --plain` for emergency direct access.
+
 ## Remote command-line access
 
-To use `xp` for home servers while away, install the official Termix CLI once
-and sign in to the remote primary:
+For Termix Server 2.7.1, use the matching 1.0.x CLI. A working 1.0.x login
+can stay in place. For a fresh setup on this server version, run the following
+and sign in to your own Termix origin.
 
 ```bash
-npm install -g @termix-cli/cli
+npm install -g @termix-ssh/cli@1.0.2
 termix login --url https://termix.homenet.house
 ```
 
-The login uses your Termix account and is stored in Linux Secret Service. The
+The login uses your Termix account. Verify keyring storage on your system, as
+the CLI may store its token in its local config if keyring support is missing. The
 CLI session expires periodically and may ask you to sign in again. This is a
 separate login from `xp`'s API key. No desktop app or background CLI service is
 needed. When `xp` finds that the laptop cannot reach the chosen target directly,
