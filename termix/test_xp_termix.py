@@ -4,7 +4,6 @@ import io
 import json
 import os
 from pathlib import Path
-import shlex
 import socket
 import subprocess
 import tempfile
@@ -109,199 +108,39 @@ class NativeTests(unittest.TestCase):
             native.assert_called_once_with(host)
             remote.assert_not_called()
 
-    def test_reachable_host_uses_mosh_when_installed_and_direct_forces_ssh(self):
-        host = {'ip': '10.0.10.100', 'port': 22, 'username': 'root'}
-        with patch.object(xp, 'direct_tcp_available', return_value=True), \
-             patch.object(xp.shutil, 'which', return_value='/usr/bin/mosh'), \
-             patch.object(xp, 'connect_native', return_value=0) as native:
-            xp.connect(host, termix_url='https://termix.example')
-            native.assert_called_once_with(host, mosh_binary='/usr/bin/mosh', prepare=True)
-            native.reset_mock()
-            xp.connect(host, termix_url='https://termix.example', direct_only=True)
-            native.assert_called_once_with(host)
-
-    def test_mosh_bootstrap_keeps_saved_ssh_auth_and_host_checks(self):
-        host = {'ip': '10.0.10.100', 'port': 2222, 'username': 'root',
-                'password': 'SAVED-SECRET', 'key': None, 'unavailable_reason': ''}
-
-        def inspect(argv, *, env):
-            self.assertEqual(argv[0], '/usr/bin/mosh')
-            self.assertEqual(argv[-2:], ['--', 'root@10.0.10.100'])
-            ssh = shlex.split(argv[1].removeprefix('--ssh='))
-            self.assertEqual(ssh[0], '/usr/bin/ssh')
-            self.assertEqual(ssh[-4:], ['-p', '2222', '-l', 'root'])
-            self.assertIn('StrictHostKeyChecking=ask', ssh)
-            self.assertEqual(env['SSH_ASKPASS_REQUIRE'], 'force')
-            self.assertTrue(Path(env['SSH_ASKPASS']).is_file())
-            self.assertNotIn('SAVED-SECRET', repr(argv))
-            return 0
-
-        with patch.object(xp.shutil, 'which', return_value='/usr/bin/ssh'), \
-             patch.object(xp.subprocess, 'call', side_effect=inspect):
-            self.assertEqual(xp.connect_native(host, mosh_binary='/usr/bin/mosh'), 0)
-
-    def test_mosh_preparation_preserves_auth_and_falls_back_for_missing_remote(self):
+    def test_reachable_host_opens_one_ssh_session_with_saved_auth(self):
         for key in (None, 'PRIVATE-KEY'):
             host = {'ip': '192.0.2.10', 'port': 2222, 'username': 'root',
                     'password': 'SAVED-SECRET', 'key': key,
                     'keyPassword': 'KEY-SECRET', 'unavailable_reason': ''}
-            probes = []
 
-            def check(argv, *, env, **kwargs):
-                probes.append(argv)
+            def shell(argv, *, env):
+                self.assertEqual(argv[0], '/usr/bin/ssh')
+                self.assertEqual(argv[-6:], ['-p', '2222', '-l', 'root', '--', host['ip']])
                 self.assertIn('StrictHostKeyChecking=ask', argv)
-                self.assertEqual(argv[argv.index('-p') + 1], '2222')
-                self.assertEqual(argv[argv.index('-l') + 1], 'root')
-                self.assertEqual(argv[-2], host['ip'])
-                self.assertNotIn('SECRET', repr(argv))
+                self.assertEqual(env['SSH_ASKPASS_REQUIRE'], 'force')
+                self.assertTrue(Path(env['SSH_ASKPASS']).is_file())
+                for secret in (host['password'], host['keyPassword'], key):
+                    if secret:
+                        self.assertNotIn(secret, repr(argv))
+                        self.assertNotIn(secret, env.values())
                 with socket.socket(socket.AF_UNIX) as client:
                     client.connect(env['XP_ASKPASS_SOCKET'])
                     client.sendall(b'keyPassword' if key else b'password')
                     self.assertEqual(client.recv(4096).decode(), 'KEY-SECRET' if key else 'SAVED-SECRET')
                 if key:
                     self.assertEqual(Path(argv[argv.index('-i') + 1]).read_text(), key + '\n')
-                return subprocess.CompletedProcess(argv, 0, 'XP_MOSH_MISSING' if len(probes) == 1 else '')
-
-            def shell(argv, *, env):
-                self.assertEqual(argv[0], '/usr/bin/ssh')
-                self.assertEqual(argv[-2:], ['--', host['ip']])
-                self.assertEqual(argv[:-2], probes[0][:-4])
-                self.assertTrue(Path(env['SSH_ASKPASS']).exists())
                 return 7
 
             with self.subTest(key=bool(key)), \
-                 patch.object(xp.shutil, 'which', return_value='/usr/bin/ssh'), \
-                 patch.object(xp.subprocess, 'run', side_effect=check), \
-                 patch.object(xp.subprocess, 'call', side_effect=shell), \
-                 contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(xp.connect_native(host, mosh_binary='/usr/bin/mosh', prepare=True), 7)
-                self.assertEqual(len(probes), 2)
-                self.assertIn('nohup sh -c', probes[1][-1])
-                self.assertIn('timeout -k 5 120 sh -c', probes[1][-1])
-                self.assertIn('</dev/null >/dev/null 2>&1 &', probes[1][-1])
-
-    def test_ready_remote_selects_mosh_only_with_local_binary(self):
-        result = subprocess.CompletedProcess([], 0, 'XP_MOSH_READY')
-        with patch.object(xp.subprocess, 'run', return_value=result), \
-             patch.object(xp, 'report_mosh_install') as install, \
-             contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(xp.prepare_mosh(['ssh'], {}, '192.0.2.1', '/usr/bin/mosh'), '/usr/bin/mosh')
-            install.assert_not_called()
-            self.assertIsNone(xp.prepare_mosh(['ssh'], {}, '192.0.2.1', None))
-            self.assertEqual(install.call_args.args[0][:2], ['sh', '-c'])
-            self.assertEqual(install.call_args.args[2], 'locally')
-
-    def test_mosh_preparation_failures_never_block_ssh(self):
-        host = {'ip': '192.0.2.1', 'port': 22, 'username': 'root',
-                'password': 'secret', 'key': None, 'unavailable_reason': ''}
-        missing = subprocess.CompletedProcess([], 0, 'XP_MOSH_MISSING')
-        denied = subprocess.CompletedProcess([], 255, '')
-        timeout = subprocess.TimeoutExpired('ssh', 15)
-        for responses in ([denied], [timeout], [OSError('failed')],
-                          [missing, timeout], [missing, OSError('failed')]):
-            with self.subTest(responses=responses), \
-                 patch.object(xp.shutil, 'which', return_value='/usr/bin/ssh'), \
-                 patch.object(xp.subprocess, 'run', side_effect=responses), \
-                 patch.object(xp.subprocess, 'call', return_value=0) as shell, \
-                 contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(xp.connect_native(host, mosh_binary='/usr/bin/mosh', prepare=True), 0)
-                self.assertEqual(shell.call_args.args[0][0], '/usr/bin/ssh')
-
-    def test_missing_local_install_failure_stays_on_ssh(self):
-        result = subprocess.CompletedProcess([], 0, 'XP_MOSH_READY')
-        with patch.object(xp.subprocess, 'run', side_effect=[OSError('failed'), result]), \
-             contextlib.redirect_stderr(io.StringIO()) as output:
-            self.assertIsNone(xp.prepare_mosh(['ssh'], {}, '192.0.2.1', None))
-            self.assertIn('could not prepare install', output.getvalue())
-
-    def test_mosh_start_failures_fall_back_but_success_and_interrupt_do_not(self):
-        host = {'ip': '192.0.2.1', 'port': 22, 'username': 'root',
-                'password': 'secret', 'key': None, 'unavailable_reason': ''}
-        for results in ([OSError('missing binary'), 0], [1, 0], [4, 7], [0], [130], [-2], [143]):
-            with patch.object(xp.shutil, 'which', return_value='/usr/bin/ssh'), \
-                 patch.object(xp.subprocess, 'call', side_effect=results) as shell, \
-                 contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(xp.connect_native(host, mosh_binary='/usr/bin/mosh'), results[-1])
-                self.assertEqual(shell.call_count, len(results))
-                if len(results) == 2:
-                    self.assertEqual(shell.call_args.args[0][0], '/usr/bin/ssh')
-
-    def test_mosh_locale_probe_and_server_use_available_utf8(self):
-        for locales, native, expected in ((['C', 'C.utf8', 'POSIX'], False, 'C.utf8'),
-                                          (['C', 'en_GB.UTF-8'], False, 'en_GB.UTF-8'),
-                                          (['C'], False, None),
-                                          (['C'], True, 'en_US.UTF-8')):
-            with self.subTest(locales=locales, native=native), tempfile.TemporaryDirectory() as folder:
-                path = Path(folder)
-                locale = path / 'locale'
-                locale.write_text('#!/bin/sh\n'
-                                  'case "$1" in\n'
-                                  '-a) printf "%s\\n" ' + shlex.join(locales) + ';;\n'
-                                  'charmap) case "${LC_ALL:-$LC_CTYPE}" in\n' +
-                                  ('en_US.UTF-8) echo UTF-8;;\n' if native else '') +
-                                  'C.utf8|en_GB.UTF-8) echo UTF-8;;\n'
-                                  '*) echo US-ASCII; exit 1;; esac;; esac\n')
-                locale.chmod(0o700)
-                server = path / 'mosh-server'
-                server.write_text('#!/bin/sh\nprintf "%s\\n" "$LC_ALL" "$LANG" "$@"\n')
-                server.chmod(0o700)
-                env = {**os.environ, 'PATH': folder + os.pathsep + os.environ['PATH'],
-                       'LANG': 'en_US.UTF-8', 'LC_CTYPE': 'en_US.UTF-8',
-                       'LC_MESSAGES': 'unavailable.UTF-8', 'LC_ALL': ''}
-                probe = subprocess.run(['/bin/sh', '-c', xp.MOSH_PROBE], env=env,
-                                       capture_output=True, text=True)
-                bootstrap = subprocess.run(['/bin/sh', '-c', xp.MOSH_SERVER +
-                                            " new -l LANG=en_US.UTF-8 -- 'command with spaces'"],
-                                           env=env, capture_output=True, text=True)
-                if expected:
-                    self.assertEqual(probe.stdout, 'XP_MOSH_READY')
-                    self.assertEqual(probe.returncode, 0)
-                    self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr)
-                    self.assertEqual(bootstrap.stdout.splitlines(),
-                                     [expected, expected, 'new', '-l', 'LANG=en_US.UTF-8',
-                                      '--', 'command with spaces'])
-                else:
-                    self.assertNotEqual(probe.returncode, 0)
-                    self.assertNotEqual(bootstrap.returncode, 0)
-                    self.assertEqual(bootstrap.stdout, '')
-
-    def test_package_install_uses_root_or_noninteractive_sudo(self):
-        for uid, sudo_status, expected in (('0', 0, True), ('1000', 0, True), ('1000', 1, False)):
-            with self.subTest(uid=uid, sudo_status=sudo_status), tempfile.TemporaryDirectory() as folder:
-                path = Path(folder)
-                scripts = {
-                    'id': '#!/bin/sh\nprintf "%s" ' + uid + '\n',
-                    'sudo': '#!/bin/sh\n[ "$1" = -n ] || exit 99\nshift\n'
-                            '[ "$1" != true ] || exit ' + str(sudo_status) + '\nexec "$@"\n',
-                    'env': '#!/bin/sh\nshift\nexec "$@"\n',
-                    'apt-get': '#!/bin/sh\nprintf "%s\\n" "$@" > "$INSTALL_LOG"\n',
-                }
-                for name, script in scripts.items():
-                    binary = path / name
-                    binary.write_text(script)
-                    binary.chmod(0o700)
-                log = path / 'installed'
-                result = subprocess.run(['/bin/sh', '-c', xp.MOSH_INSTALL],
-                                        env={'PATH': folder, 'INSTALL_LOG': str(log)}, capture_output=True)
-                self.assertEqual(result.returncode == 0, expected)
-                self.assertEqual(log.exists(), expected)
-                if expected:
-                    self.assertEqual(log.read_text().splitlines(), ['-o', 'DPkg::Lock::Timeout=5', 'install', '-y', 'mosh'])
-
-    def test_remote_install_command_detaches_all_streams(self):
-        missing = subprocess.CompletedProcess([], 0, 'XP_MOSH_MISSING')
-        with patch.object(xp.subprocess, 'run', return_value=missing) as run, \
-             patch.object(xp, 'MOSH_INSTALL', '/bin/sleep 0.4'), \
-             contextlib.redirect_stderr(io.StringIO()):
-            self.assertIsNone(xp.prepare_mosh(['ssh'], {}, '192.0.2.1', '/usr/bin/mosh'))
-            command = run.call_args.args[0][-1]
-        # Capturing pipes would wait for the installer if it inherited SSH's
-        # streams. The package job deliberately outlasts this shell's deadline.
-        with tempfile.TemporaryDirectory() as folder:
-            result = subprocess.run(['/bin/sh', '-c', command], env={**os.environ, 'XDG_STATE_HOME': folder},
-                                    capture_output=True, timeout=0.3)
-            self.assertEqual(result.returncode, 0)
-            time.sleep(0.5)
+                 patch.object(xp, 'direct_tcp_available', return_value=True), \
+                 patch.object(xp.shutil, 'which', return_value='/usr/bin/ssh') as lookup, \
+                 patch.object(xp.subprocess, 'run') as probe, \
+                 patch.object(xp.subprocess, 'call', side_effect=shell) as session:
+                self.assertEqual(xp.connect(host, termix_url='https://termix.example'), 7)
+                lookup.assert_called_once_with('ssh')
+                probe.assert_not_called()
+                session.assert_called_once()
 
     def test_explicit_remote_selection_skips_direct_probe(self):
         host = {'ip': '10.0.10.100', 'port': 22, 'username': 'root'}
@@ -627,84 +466,6 @@ class CascadeTests(unittest.TestCase):
         for urls in (['https://one.invalid'],['https://one.invalid','https://one.invalid/'],
                      ['http://one.invalid','https://two.invalid'],['https://one.invalid/path','https://two.invalid']):
             with self.assertRaises(xp.Error): xp.validate_servers(urls)
-
-
-class MoshInstallStatusTests(unittest.TestCase):
-    def fixture(self, folder, *, missing=(), uid='0'):
-        path = Path(folder)
-        binary = path / 'bin'
-        binary.mkdir()
-        for name in ('sh', 'timeout', 'nohup', 'mkdir', 'chmod', 'cat', 'date', 'rmdir', 'mv', 'rm', 'stat'):
-            if name not in missing:
-                (binary / name).symlink_to(xp.shutil.which(name))
-        for name, script in {'id': 'printf "%s" ' + uid,
-                             'sudo': 'exit 1', 'apt-get': 'exit 99'}.items():
-            if name not in missing:
-                target = binary / name
-                target.write_text('#!/bin/sh\n' + script + '\n')
-                target.chmod(0o700)
-        return {**os.environ, 'PATH': str(binary), 'XDG_STATE_HOME': str(path / 'state')}
-
-    def invoke(self, env, retry=False):
-        return subprocess.run(['/bin/sh', '-c', xp.mosh_install_command(retry)], env=env,
-                              capture_output=True, text=True, timeout=1)
-
-    def wait_for_status(self, state):
-        for _ in range(100):
-            if (state / 'status').exists() and not (state / 'pending').exists():
-                return
-            time.sleep(0.01)
-        self.fail('bounded mock worker did not finish')
-
-    def test_preflight_reports_blockers_without_starting_installs(self):
-        for missing, uid, reason in ((('timeout',), '0', 'timeout is missing'),
-                                     (('apt-get',), '0', 'unsupported package manager'),
-                                     ((), '1000', 'root or passwordless sudo')):
-            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as folder:
-                env = self.fixture(folder, missing=missing, uid=uid)
-                result = self.invoke(env)
-                self.assertEqual(result.returncode, 0)
-                self.assertIn(reason, result.stdout)
-                self.assertNotIn('Started', result.stdout)
-                self.assertFalse((Path(folder) / 'state').exists())
-
-    def test_pending_and_completed_jobs_report_status_and_keep_private_logs(self):
-        for status in (0, 23):
-            with self.subTest(status=status), tempfile.TemporaryDirectory() as folder, \
-                 patch.object(xp, 'MOSH_INSTALL', 'printf "mock package result"; /bin/sleep 0.2; exit ' + str(status)):
-                env = self.fixture(folder)
-                state = Path(env['XDG_STATE_HOME']) / 'xp-termix/mosh-install'
-                first = self.invoke(env)
-                self.assertIn('Started background install', first.stdout)
-                pending = self.invoke(env)
-                self.assertIn('already pending', pending.stdout)
-                self.wait_for_status(state)
-                self.assertEqual((state / 'status').read_text().strip(), str(status))
-                self.assertEqual((state / 'install.log').read_text(), 'mock package result')
-                self.assertEqual(state.stat().st_mode & 0o777, 0o700)
-                self.assertEqual((state / 'install.log').stat().st_mode & 0o777, 0o600)
-                self.assertEqual((state / 'status').stat().st_mode & 0o777, 0o600)
-                completed = self.invoke(env)
-                self.assertIn('Previous install finished' if status == 0 else 'Previous install failed (exit 23)', completed.stdout)
-                self.assertIn('install.log', completed.stdout)
-                self.assertNotIn('Started background install', completed.stdout)
-                retry = self.invoke(env, retry=True)
-                self.assertIn('Started background install', retry.stdout)
-                self.assertIn('install.previous.log', retry.stdout)
-                self.assertEqual((state / 'install.previous.log').read_text(), 'mock package result')
-                self.wait_for_status(state)
-
-    def test_stale_pending_install_can_retry(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(xp, 'MOSH_INSTALL', 'exit 0'):
-            env = self.fixture(folder)
-            state = Path(env['XDG_STATE_HOME']) / 'xp-termix/mosh-install'
-            (state / 'pending').mkdir(parents=True)
-            (state / 'started').write_text('1')
-            result = self.invoke(env)
-            self.assertIn('Previous install was interrupted; retrying', result.stdout)
-            self.assertIn('Started background install', result.stdout)
-            self.wait_for_status(state)
-
 
 
 class UpdateScriptTests(unittest.TestCase):

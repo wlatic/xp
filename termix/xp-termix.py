@@ -634,161 +634,13 @@ def connect_via_termix(host, termix_url):
     return subprocess.call([binary, 'ssh', host_id], env=env)
 
 
-# Install only from the system package manager, never prompt for sudo, and let
-# the current terminal open over SSH while the bounded background job runs.
-MOSH_INSTALL = """set -eu
-if [ "$(id -u)" = 0 ]; then
-    as_root() { "$@"; }
-else
-    command -v sudo >/dev/null 2>&1 || exit 1
-    sudo -n true || exit 1
-    as_root() { sudo -n "$@"; }
-fi
-if command -v apt-get >/dev/null 2>&1; then
-    as_root env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=5 install -y mosh
-elif command -v dnf >/dev/null 2>&1; then
-    as_root dnf -y install mosh
-elif command -v yum >/dev/null 2>&1; then
-    as_root yum -y install mosh
-elif command -v apk >/dev/null 2>&1; then
-    as_root apk add mosh
-elif command -v pacman >/dev/null 2>&1; then
-    as_root pacman -S --needed --noconfirm mosh
-elif command -v zypper >/dev/null 2>&1; then
-    as_root zypper --non-interactive install mosh
-else
-    exit 1
-fi
-"""
-
-
-
-# Use a locale available on this server, without changing its global settings.
-# Mosh's client-supplied -l options are only a fallback when the native locale
-# is unusable; setting a valid LC_ALL here also avoids that incompatible locale.
-MOSH_UTF8 = """xp_charmap=$(locale charmap 2>/dev/null) || xp_charmap=
-if [ "$xp_charmap" != UTF-8 ] && [ "$xp_charmap" != UTF8 ]; then
-    xp_utf8=
-    for xp_locale in $(LC_ALL=C locale -a 2>/dev/null); do
-        case "$xp_locale" in
-            *.[uU][tT][fF]8|*.[uU][tT][fF]-8)
-                xp_charmap=$(LC_ALL="$xp_locale" locale charmap 2>/dev/null) || continue
-                case "$xp_charmap" in UTF-8|UTF8) xp_utf8=$xp_locale; break;; esac
-                ;;
-        esac
-    done
-    [ -n "$xp_utf8" ] || exit 1
-else
-    xp_utf8=${LC_ALL:-${LC_CTYPE:-${LANG:-}}}
-fi
-# Override all categories, including an invalid forwarded LC_MESSAGES.
-export LC_ALL="$xp_utf8" LANG="$xp_utf8"
-"""
-MOSH_SERVER = 'sh -c ' + shlex.quote(MOSH_UTF8 + 'exec mosh-server "$@"\n') + ' xp-mosh'
-MOSH_PROBE = ('if ! command -v mosh-server >/dev/null 2>&1; then '
-              'printf XP_MOSH_MISSING; exit 0; fi\n' + MOSH_UTF8 + 'printf XP_MOSH_READY')
-
-
-def mosh_install_command(retry=False):
-    """Prepare a private, detached install; print status, never package output."""
-    worker = ('timeout -k 5 120 sh -c ' + shlex.quote(MOSH_INSTALL) +
-              ' >"$1/install.log" 2>&1; xp_code=$?; '
-              'printf "%s\\n" "$xp_code" >"$1/status"; rmdir "$1/pending"')
-    return ("XP_MOSH_INSTALL_RETRY=1\n" if retry else "") + """umask 077
-for xp_tool in timeout nohup; do
-    command -v "$xp_tool" >/dev/null 2>&1 || {
-        printf 'Automatic install unavailable: %s is missing.\n' "$xp_tool"; exit 0;
-    }
-done
-xp_manager=
-for xp_tool in apt-get dnf yum apk pacman zypper; do
-    if command -v "$xp_tool" >/dev/null 2>&1; then xp_manager=$xp_tool; break; fi
-done
-[ -n "$xp_manager" ] || { printf 'Automatic install unavailable: unsupported package manager.\n'; exit 0; }
-if [ "$(id -u)" != 0 ]; then
-    if ! command -v sudo >/dev/null 2>&1 || ! timeout -k 1 5 sudo -n true >/dev/null 2>&1; then
-        printf 'Automatic install unavailable: root or passwordless sudo is required; install mosh manually.\n'
-        exit 0
-    fi
-fi
-xp_dir=${XDG_STATE_HOME:-$HOME/.local/state}/xp-termix/mosh-install
-mkdir -p "$xp_dir" && chmod 700 "$xp_dir" || { printf 'Cannot create private install log directory.\n'; exit 0; }
-if [ -d "$xp_dir/pending" ]; then
-    xp_now=$(date +%s)
-    xp_started=$(cat "$xp_dir/started" 2>/dev/null) || xp_started=$(stat -c %Y "$xp_dir/pending" 2>/dev/null) || xp_started=$xp_now
-    case "$xp_started" in ''|*[!0-9]*) xp_started=0;; esac
-    if [ "$((xp_now - xp_started))" -gt 150 ]; then
-        rmdir "$xp_dir/pending" 2>/dev/null || :
-        printf 'Previous install was interrupted; retrying.\n'
-    fi
-fi
-if [ -f "$xp_dir/status" ] && [ "${XP_MOSH_INSTALL_RETRY:-}" != 1 ]; then
-    xp_status=$(cat "$xp_dir/status")
-    if [ "$xp_status" = 0 ]; then
-        printf 'Previous install finished, but Mosh is still unavailable; log: %s/install.log\n' "$xp_dir"
-    else
-        printf 'Previous install failed (exit %s); log: %s/install.log\n' "$xp_status" "$xp_dir"
-    fi
-    printf 'To retry after fixing the cause, run: XP_MOSH_INSTALL_RETRY=1 xp ai\n'
-    exit 0
-fi
-if ! mkdir "$xp_dir/pending" 2>/dev/null; then
-    printf 'An install is already pending (or was interrupted); log: %s/install.log\n' "$xp_dir"
-    exit 0
-fi
-date +%s >"$xp_dir/started"
-if [ -f "$xp_dir/install.log" ]; then
-    mv "$xp_dir/install.log" "$xp_dir/install.previous.log"
-    printf 'Previous log retained: %s/install.previous.log\n' "$xp_dir"
-fi
-rm -f "$xp_dir/status"
-: >"$xp_dir/install.log"
-chmod 600 "$xp_dir/install.log"
-nohup sh -c """ + shlex.quote(worker) + """ xp-mosh-install "$xp_dir" </dev/null >/dev/null 2>&1 &
-printf 'Started background install for next time; log: %s/install.log\n' "$xp_dir"
-"""
-
-
-def report_mosh_install(command, env, location):
-    try:
-        result = subprocess.run(command, env=env, capture_output=True, text=True,
-                                timeout=15, check=False)
-        message = result.stdout.strip() if result.returncode == 0 else ''
-        print(f'Mosh install {location}: ' + (message or 'could not prepare install; using SSH.'), file=sys.stderr)
-    except (OSError, subprocess.TimeoutExpired):
-        print(f'Mosh install {location}: could not prepare install; using SSH.', file=sys.stderr)
-
-
-def prepare_mosh(ssh, env, host, mosh_binary):
-    """Check both ends using saved SSH auth; missing tools keep this call on SSH."""
-    if not mosh_binary:
-        print('Mosh is missing locally; using SSH.', file=sys.stderr)
-        report_mosh_install(['sh', '-c', mosh_install_command(env.get('XP_MOSH_INSTALL_RETRY') == '1')], env, 'locally')
-    remote = ssh + ['-T', '--', host]
-    try:
-        result = subprocess.run(remote + [MOSH_PROBE],
-                                env=env, capture_output=True, text=True, timeout=15, check=False)
-        if result.returncode == 0 and result.stdout.strip() == 'XP_MOSH_READY':
-            return mosh_binary
-        if result.returncode == 0 and result.stdout.strip() == 'XP_MOSH_MISSING':
-            print('Mosh is missing on the host; using SSH.', file=sys.stderr)
-            report_mosh_install(remote + [mosh_install_command(env.get('XP_MOSH_INSTALL_RETRY') == '1')], env, 'on the host')
-        else:
-            print('Could not verify remote Mosh; using SSH.', file=sys.stderr)
-    except (OSError, subprocess.TimeoutExpired):
-        print('Could not prepare Mosh; using SSH.', file=sys.stderr)
-    return None
-
-
 def connect(host, *, termix_url, via_termix=False, direct_only=False):
     if via_termix or (not direct_only and not direct_tcp_available(host)):
         return connect_via_termix(host, termix_url)
-    if direct_only:
-        return connect_native(host)
-    return connect_native(host, mosh_binary=shutil.which('mosh'), prepare=True)
+    return connect_native(host)
 
 
-def connect_native(host, mosh_binary=None, prepare=False):
+def connect_native(host):
     if host['unavailable_reason']:
         raise Error(host['unavailable_reason'])
     binary = shutil.which('ssh')
@@ -843,28 +695,8 @@ def connect_native(host, mosh_binary=None, prepare=False):
                 argv += ['-o', 'IdentitiesOnly=yes', '-o', 'PreferredAuthentications=publickey', '-i', f'/proc/{os.getpid()}/fd/{keyfd}']
             else:
                 argv += ['-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password,keyboard-interactive']
-            argv += ['-p', str(host['port']), '-l', host['username']]
-            if prepare:
-                mosh_binary = prepare_mosh(argv, env, host['ip'], mosh_binary)
-            ssh_argv = argv + ['--', host['ip']]
-            if mosh_binary:
-                # Mosh uses SSH only to start mosh-server. Keep the same host-key
-                # checks and temporary credential helpers for that bootstrap.
-                argv = [mosh_binary, '--ssh=' + shlex.join(argv), '--server=' + MOSH_SERVER, '--',
-                        host['username'] + '@' + host['ip']]
-            else:
-                argv += ['--', host['ip']]
-            try:
-                status = subprocess.call(argv, env=env)
-                # Successful exits and explicit interruptions must not reopen a
-                # shell. Keep terminal streams inherited for interactive Mosh.
-                if not mosh_binary or status in (0, 129, 130, 143, -1, -2, -15):
-                    return status
-            except OSError:
-                if not mosh_binary:
-                    raise
-            print('Mosh failed; using SSH.', file=sys.stderr)
-            return subprocess.call(ssh_argv, env=env)
+            argv += ['-p', str(host['port']), '-l', host['username'], '--', host['ip']]
+            return subprocess.call(argv, env=env)
         finally:
             if keyfd is not None:
                 os.close(keyfd)
